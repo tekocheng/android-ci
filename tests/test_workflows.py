@@ -148,6 +148,7 @@ def main() -> None:
     used = set(re.findall(r"needs\.build\.outputs\.([a-z_]+)", rel_text))
     assert used <= declared, f"Undeclared outputs referenced: {used - declared}"
     assert "pkg_artifact" not in rel_text, "pkg_artifact output should be replaced by constant release-pkg"
+    assert "outputs.apk_name" not in rel_text, "apk_name output should be discovered from release-pkg to avoid secret-masking"
     assert rel_text.count("name: release-pkg") == 2, "release-pkg must be used by both upload and download steps"
     print("OK input validation and output wiring cases")
 

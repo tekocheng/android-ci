@@ -116,7 +116,6 @@ jobs:
       release_tag: ${{ steps.version.outputs.release_tag }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
       should_publish: ${{ steps.version.outputs.should_publish }}
-      apk_name: ${{ steps.stage.outputs.apk_name }}
     steps:
       - name: Validate workflow inputs
         env:
@@ -339,7 +338,6 @@ jobs:
           retention-days: 7
 
       - name: Stage APK and checksums
-        id: stage
         env:
           BUILD_MODE: ${{ inputs.build_mode }}
           ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
@@ -374,7 +372,6 @@ jobs:
               (cd "$stage_dir" && sha256sum "$apk_name" > "${apk_name}.sha256" && sha256sum -c "${apk_name}.sha256")
             fi
           fi
-          echo "apk_name=${apk_name}" >> "$GITHUB_OUTPUT"
 
       - name: Upload release package artifact
         if: inputs.build_mode == 'release-signed'
@@ -418,13 +415,20 @@ jobs:
           VERSION_NAME: ${{ needs.build.outputs.version_name }}
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
-          APK_NAME: ${{ needs.build.outputs.apk_name }}
           CHECKSUM_MODE: ${{ inputs.checksum_mode }}
           INCLUDE_VC_MARKER: ${{ inputs.include_version_code_marker }}
           MARK_LATEST: ${{ inputs.mark_latest_on_stable }}
           PKG_DIR: ${{ runner.temp }}/release-pkg
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          # Discover APK directly from release-pkg so job outputs never trip secret-masking on key aliases.
+          found_apks=("${PKG_DIR}"/*.apk)
+          if [[ ${#found_apks[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 APK in ${PKG_DIR}, found ${#found_apks[@]}."
+            exit 1
+          fi
+          APK_NAME="$(basename "${found_apks[0]}")"
           assets=("${PKG_DIR}/${APK_NAME}")
           if [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "both" ]]; then
             (cd "$PKG_DIR" && sha256sum -c SHA256SUMS.txt)
