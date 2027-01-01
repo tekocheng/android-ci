@@ -1,0 +1,75 @@
+name: Reusable Android Verify
+
+on:
+  workflow_call:
+    inputs:
+      artifact_prefix:
+        description: "Slug prefix for optional lint report artifact"
+        type: string
+        required: false
+        default: "android"
+      gradle_version:
+        description: "Gradle version to install via setup-gradle"
+        type: string
+        required: false
+        default: "9.7.1"
+      java_version:
+        description: "Temurin JDK version"
+        type: string
+        required: false
+        default: "21"
+      run_lint:
+        description: "Run lintDebug alongside testDebugUnitTest"
+        type: boolean
+        required: false
+        default: false
+      upload_lint_report:
+        description: "Upload lint-results-debug.* artifact if generated"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Unit Tests & Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: ${{ inputs.gradle_version }}
+
+      - name: Run checks
+        env:
+          RUN_LINT: ${{ inputs.run_lint }}
+        run: |
+          set -euo pipefail
+          tasks=(testDebugUnitTest)
+          if [[ "$RUN_LINT" == "true" ]]; then
+            tasks+=(lintDebug)
+          fi
+          gradle --no-daemon --console=plain "${tasks[@]}"
+
+      - name: Upload Lint report (if generated)
+        if: always() && inputs.upload_lint_report == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_prefix }}-verify-lint-report
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 7

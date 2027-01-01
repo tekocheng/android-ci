@@ -1,0 +1,490 @@
+name: Reusable Android Release
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "Display name used in release titles and notes (e.g. Nagi)"
+        type: string
+        required: true
+      artifact_prefix:
+        description: "Slug prefix for uploaded workflow artifacts (e.g. nagi)"
+        type: string
+        required: true
+      apk_name_pattern:
+        description: "Output APK filename pattern using {version} placeholder"
+        type: string
+        required: true
+      gradle_version:
+        description: "Gradle version to install via setup-gradle"
+        type: string
+        required: false
+        default: "9.7.1"
+      java_version:
+        description: "Temurin JDK version"
+        type: string
+        required: false
+        default: "21"
+      signing_env_prefix:
+        description: "Env var prefix expected by app/build.gradle.kts (e.g. NAGI_ or empty)"
+        type: string
+        required: false
+        default: ""
+      version_pass_mode:
+        description: "How to pass version overrides to Gradle: env or gradle_prop"
+        type: string
+        required: false
+        default: "env"
+      version_code_offset:
+        description: "Integer offset added to git commit count for versionCode"
+        type: number
+        required: false
+        default: 0
+      build_mode:
+        description: "Build variant: release-signed, minified-preview, or debug"
+        type: string
+        required: false
+        default: "release-signed"
+      version_name_override:
+        description: "Optional versionName override (X.Y.Z or X.Y.Z-ci.<n>.<sha>)"
+        type: string
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish signed APK and checksums to GitHub Releases"
+        type: boolean
+        required: false
+        default: true
+      checksum_mode:
+        description: "Checksum asset mode: sums (SHA256SUMS.txt), per_apk (<apk>.sha256), or both"
+        type: string
+        required: false
+        default: "sums"
+      run_lint:
+        description: "Run lintDebug during build"
+        type: boolean
+        required: false
+        default: true
+      upload_lint_report:
+        description: "Upload lint-results-debug.* artifact if generated"
+        type: boolean
+        required: false
+        default: false
+      upload_room_schemas:
+        description: "Upload app/schemas/** artifact if present"
+        type: boolean
+        required: false
+        default: false
+      include_version_code_marker:
+        description: "Include <!-- version-code:<n> --> marker in release notes"
+        type: boolean
+        required: false
+        default: false
+      allow_debug_signing_flag:
+        description: "Pass -PallowDebugSigning=true for minified-preview builds"
+        type: boolean
+        required: false
+        default: true
+      mark_latest_on_stable:
+        description: "Pass --latest when creating a stable release"
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      KEYSTORE_BASE64:
+        required: false
+      KEYSTORE_PASSWORD:
+        required: false
+      KEY_ALIAS:
+        required: false
+      KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test, Lint & Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      should_publish: ${{ steps.version.outputs.should_publish }}
+      apk_name: ${{ steps.stage.outputs.apk_name }}
+      pkg_artifact: ${{ steps.stage.outputs.pkg_artifact }}
+    steps:
+      - name: Validate workflow inputs
+        env:
+          ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
+          APK_NAME_PATTERN: ${{ inputs.apk_name_pattern }}
+          SIGNING_PREFIX: ${{ inputs.signing_env_prefix }}
+          VERSION_PASS_MODE: ${{ inputs.version_pass_mode }}
+          BUILD_MODE: ${{ inputs.build_mode }}
+          CHECKSUM_MODE: ${{ inputs.checksum_mode }}
+          VERSION_CODE_OFFSET: ${{ inputs.version_code_offset }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_PREFIX" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "::error::Invalid artifact_prefix: $ARTIFACT_PREFIX"; exit 1; }
+          [[ "$APK_NAME_PATTERN" != *".."* && "$APK_NAME_PATTERN" =~ ^[A-Za-z0-9._-]*\{version\}[A-Za-z0-9._-]*\.apk$ ]] || { echo "::error::Invalid apk_name_pattern: $APK_NAME_PATTERN"; exit 1; }
+          [[ "$SIGNING_PREFIX" =~ ^[A-Z0-9_]*$ ]] || { echo "::error::Invalid signing_env_prefix: $SIGNING_PREFIX"; exit 1; }
+          [[ "$VERSION_PASS_MODE" == "env" || "$VERSION_PASS_MODE" == "gradle_prop" ]] || { echo "::error::Invalid version_pass_mode: $VERSION_PASS_MODE"; exit 1; }
+          [[ "$BUILD_MODE" == "release-signed" || "$BUILD_MODE" == "minified-preview" || "$BUILD_MODE" == "debug" ]] || { echo "::error::Invalid build_mode: $BUILD_MODE"; exit 1; }
+          [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "per_apk" || "$CHECKSUM_MODE" == "both" ]] || { echo "::error::Invalid checksum_mode: $CHECKSUM_MODE"; exit 1; }
+          [[ "$VERSION_CODE_OFFSET" =~ ^[0-9]+$ ]] || { echo "::error::Invalid version_code_offset: $VERSION_CODE_OFFSET"; exit 1; }
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VER: ${{ inputs.version_name_override }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          BUILD_MODE: ${{ inputs.build_mode }}
+          VERSION_CODE_OFFSET: ${{ inputs.version_code_offset }}
+        run: |
+          set -euo pipefail
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          VERSION_CODE="$((COMMIT_COUNT + VERSION_CODE_OFFSET))"
+          PUBLISH="false"
+          if [[ -n "${INPUT_VER}" ]]; then
+            CLEAN_VER="${INPUT_VER#v}"
+            if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid version_name_override: $INPUT_VER"
+              exit 1
+            fi
+            VERSION_NAME="$CLEAN_VER"
+            RELEASE_TAG="v${CLEAN_VER}"
+            if [[ "$CLEAN_VER" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            PUBLISH="true"
+          elif [[ "${GITHUB_REF_TYPE:-branch}" == "tag" ]]; then
+            if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              VERSION_NAME="${GITHUB_REF_NAME#v}"
+              RELEASE_TAG="$GITHUB_REF_NAME"
+              IS_PRERELEASE="false"
+              PUBLISH="true"
+            elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]]; then
+              VERSION_NAME="${GITHUB_REF_NAME#v}"
+              RELEASE_TAG="$GITHUB_REF_NAME"
+              IS_PRERELEASE="true"
+              PUBLISH="true"
+            else
+              echo "::error::Unsupported tag format: $GITHUB_REF_NAME"
+              exit 1
+            fi
+          else
+            BASE_VER="$(sed -nE 's/^[[:space:]]*val baseVersion = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+            if [[ -z "$BASE_VER" ]]; then
+              echo "::error::Could not parse baseVersion from app/build.gradle.kts"
+              exit 1
+            fi
+            # Match only stable vX.Y.Z tags so CI prerelease tags never reset CI_COUNT.
+            LATEST_STABLE="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+            if [[ -n "$LATEST_STABLE" ]]; then
+              CI_COUNT="$(git rev-list --count "${LATEST_STABLE}..HEAD")"
+            else
+              CI_COUNT="$COMMIT_COUNT"
+            fi
+            if [[ -n "$LATEST_STABLE" && "${LATEST_STABLE#v}" == "$BASE_VER" && "$CI_COUNT" -gt 0 ]]; then
+              echo "::warning::baseVersion $BASE_VER matches latest stable tag $LATEST_STABLE; bump baseVersion to the next patch so CI builds sort above it."
+            fi
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            if [[ "$CI_COUNT" -eq 0 ]]; then
+              VERSION_NAME="$BASE_VER"
+              RELEASE_TAG="v${BASE_VER}"
+              IS_PRERELEASE="false"
+              PUBLISH="false"
+            else
+              VERSION_NAME="${BASE_VER}-ci.${CI_COUNT}.${SHORT_SHA}"
+              RELEASE_TAG="v${VERSION_NAME}"
+              IS_PRERELEASE="true"
+              PUBLISH="true"
+            fi
+          fi
+          if [[ "$BUILD_MODE" != "release-signed" || "$INPUT_PUBLISH" != "true" ]]; then
+            PUBLISH="false"
+          fi
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "should_publish=${PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION_NAME} code=${VERSION_CODE} tag=${RELEASE_TAG} prerelease=${IS_PRERELEASE} publish=${PUBLISH}"
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          gradle-version: ${{ inputs.gradle_version }}
+
+      - name: Decode and verify release keystore
+        id: sign
+        if: inputs.build_mode == 'release-signed'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cleaned_b64="$(printf '%s' "${KEYSTORE_BASE64:-}" | tr -d '[:space:]')"
+          if [[ -z "$cleaned_b64" || "$cleaned_b64" == "REPLACE_ME" || -z "${KEYSTORE_PASSWORD:-}" || "$KEYSTORE_PASSWORD" == "REPLACE_ME" || -z "${KEY_ALIAS:-}" || "$KEY_ALIAS" == "REPLACE_ME" || -z "${KEY_PASSWORD:-}" || "$KEY_PASSWORD" == "REPLACE_ME" ]]; then
+            echo "::error::release-signed requires all 4 signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
+          fi
+          ks_path="${RUNNER_TEMP}/release.jks"
+          printf '%s' "$cleaned_b64" | base64 -d > "$ks_path"
+          chmod 600 "$ks_path"
+          if [[ ! -s "$ks_path" ]]; then
+            echo "::error::Decoded keystore is empty."
+            rm -f "$ks_path"
+            exit 1
+          fi
+          if ! keytool_out="$(keytool -list -v -keystore "$ks_path" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" 2>&1)"; then
+            echo "::error::Failed to verify release keystore credentials/alias."
+            rm -f "$ks_path"
+            exit 1
+          fi
+          echo "Release keystore verified (fingerprints):"
+          printf '%s\n' "$keytool_out" | grep -E "SHA1:|SHA256:" || true
+          echo "keystore_file=${ks_path}" >> "$GITHUB_OUTPUT"
+
+      - name: Test, lint, and build APK
+        env:
+          BUILD_MODE: ${{ inputs.build_mode }}
+          VERSION_PASS_MODE: ${{ inputs.version_pass_mode }}
+          RUN_LINT: ${{ inputs.run_lint }}
+          ALLOW_DEBUG_SIGNING_FLAG: ${{ inputs.allow_debug_signing_flag }}
+          SIGNING_PREFIX: ${{ inputs.signing_env_prefix }}
+          VER_NAME: ${{ steps.version.outputs.version_name }}
+          VER_CODE: ${{ steps.version.outputs.version_code }}
+          KEYSTORE_FILE: ${{ steps.sign.outputs.keystore_file }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          tasks=(testDebugUnitTest)
+          if [[ "$RUN_LINT" == "true" ]]; then
+            tasks+=(lintDebug)
+          fi
+          if [[ "$BUILD_MODE" == "debug" ]]; then
+            tasks+=(assembleDebug)
+          else
+            tasks+=(assembleRelease)
+          fi
+          gradle_args=(--no-daemon --console=plain)
+          env_args=()
+          if [[ "$VERSION_PASS_MODE" == "gradle_prop" ]]; then
+            gradle_args+=("-PversionName=${VER_NAME}" "-PversionCode=${VER_CODE}")
+          else
+            env_args+=("APP_VERSION_NAME=${VER_NAME}" "APP_VERSION_CODE=${VER_CODE}")
+          fi
+          if [[ "$BUILD_MODE" == "minified-preview" && "$ALLOW_DEBUG_SIGNING_FLAG" == "true" ]]; then
+            gradle_args+=("-PallowDebugSigning=true")
+          fi
+          if [[ "$BUILD_MODE" == "release-signed" ]]; then
+            # Pass prefixed signing vars only to the Gradle process instead of persisting them to GITHUB_ENV.
+            env_args+=(
+              "${SIGNING_PREFIX}KEYSTORE_FILE=${KEYSTORE_FILE}"
+              "${SIGNING_PREFIX}KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}"
+              "${SIGNING_PREFIX}KEY_ALIAS=${KEY_ALIAS}"
+              "${SIGNING_PREFIX}KEY_PASSWORD=${KEY_PASSWORD}"
+            )
+          fi
+          if (( ${#env_args[@]} > 0 )); then
+            env "${env_args[@]}" gradle "${gradle_args[@]}" "${tasks[@]}"
+          else
+            gradle "${gradle_args[@]}" "${tasks[@]}"
+          fi
+
+      - name: Remove temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Upload Lint report (if generated)
+        if: always() && inputs.upload_lint_report == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_prefix }}-lint-report
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Room schemas
+        if: inputs.upload_room_schemas == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_prefix }}-room-schemas
+          path: app/schemas/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Stage APK and checksums
+        id: stage
+        env:
+          BUILD_MODE: ${{ inputs.build_mode }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
+          APK_NAME_PATTERN: ${{ inputs.apk_name_pattern }}
+          CHECKSUM_MODE: ${{ inputs.checksum_mode }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [[ "$BUILD_MODE" == "debug" ]]; then
+            apks=(app/build/outputs/apk/debug/*.apk)
+          else
+            apks=(app/build/outputs/apk/release/*.apk)
+          fi
+          if [[ ${#apks[@]} -eq 0 ]]; then
+            echo "::error::No built APK found for mode ${BUILD_MODE}."
+            exit 1
+          fi
+          stage_dir="${RUNNER_TEMP}/release-assets"
+          rm -rf "$stage_dir" && mkdir -p "$stage_dir"
+          if [[ "$BUILD_MODE" == "release-signed" ]]; then
+            apk_name="${APK_NAME_PATTERN//\{version\}/${VERSION_NAME}}"
+          else
+            apk_name="$(basename "${apks[0]}")"
+          fi
+          cp "${apks[0]}" "${stage_dir}/${apk_name}"
+          if [[ "$BUILD_MODE" == "release-signed" ]]; then
+            if [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "both" ]]; then
+              (cd "$stage_dir" && sha256sum "$apk_name" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+            fi
+            if [[ "$CHECKSUM_MODE" == "per_apk" || "$CHECKSUM_MODE" == "both" ]]; then
+              (cd "$stage_dir" && sha256sum "$apk_name" > "${apk_name}.sha256" && sha256sum -c "${apk_name}.sha256")
+            fi
+          fi
+          if [[ "$BUILD_MODE" == "release-signed" ]]; then
+            pkg_artifact="${ARTIFACT_PREFIX}-release-apk"
+          else
+            pkg_artifact="${ARTIFACT_PREFIX}-${BUILD_MODE}-apk"
+          fi
+          {
+            echo "apk_name=${apk_name}"
+            echo "pkg_artifact=${pkg_artifact}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.stage.outputs.pkg_artifact }}
+          path: ${{ runner.temp }}/release-assets/*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: needs.build.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download release package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.pkg_artifact }}
+          path: ${{ runner.temp }}/release-pkg
+
+      - name: Publish GitHub Release and prune older CI prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_NAME: ${{ inputs.app_name }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          APK_NAME: ${{ needs.build.outputs.apk_name }}
+          CHECKSUM_MODE: ${{ inputs.checksum_mode }}
+          INCLUDE_VC_MARKER: ${{ inputs.include_version_code_marker }}
+          MARK_LATEST: ${{ inputs.mark_latest_on_stable }}
+          PKG_DIR: ${{ runner.temp }}/release-pkg
+        run: |
+          set -euo pipefail
+          assets=("${PKG_DIR}/${APK_NAME}")
+          if [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "both" ]]; then
+            (cd "$PKG_DIR" && sha256sum -c SHA256SUMS.txt)
+            assets+=("${PKG_DIR}/SHA256SUMS.txt")
+          fi
+          if [[ "$CHECKSUM_MODE" == "per_apk" || "$CHECKSUM_MODE" == "both" ]]; then
+            (cd "$PKG_DIR" && sha256sum -c "${APK_NAME}.sha256")
+            assets+=("${PKG_DIR}/${APK_NAME}.sha256")
+          fi
+
+          if existing_sha="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish -q .targetCommitish 2>/dev/null)"; then
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              echo "::error::Stable release ${RELEASE_TAG} already exists; refusing to overwrite."
+              exit 1
+            fi
+            if [[ -n "$existing_sha" && "$existing_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Existing CI release ${RELEASE_TAG} points to ${existing_sha}, not ${GITHUB_SHA}."
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              title="${APP_NAME} CI ${VERSION_NAME}"
+              flags=(--title "$title" --target "$GITHUB_SHA" --prerelease)
+            else
+              title="${APP_NAME} v${VERSION_NAME}"
+              flags=(--title "$title" --target "$GITHUB_SHA")
+              if [[ "$MARK_LATEST" == "true" ]]; then
+                flags+=(--latest)
+              fi
+            fi
+            if [[ "$INCLUDE_VC_MARKER" == "true" ]]; then
+              if [[ "$IS_PRERELEASE" == "true" ]]; then
+                notes="<!-- version-code:${VERSION_CODE} -->"$'\n\n'"Signed CI pre-release build of ${APP_NAME} ${VERSION_NAME}."
+              else
+                notes="<!-- version-code:${VERSION_CODE} -->"$'\n\n'"Signed release build of ${APP_NAME} ${RELEASE_TAG}."
+              fi
+              flags+=(--notes "$notes")
+            else
+              flags+=(--generate-notes)
+            fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          fi
+
+          ci_tag_re='^v([0-9]+)\.([0-9]+)\.([0-9]+)-(ci|canary)([.-]([0-9]+))?([.-].*)?$'
+          is_older_ci_tag() {
+            local old="$1" cur="$2"
+            local omaj omin opat obld cmaj cmin cpat cbld
+            [[ "$old" =~ $ci_tag_re ]] || return 1
+            omaj="${BASH_REMATCH[1]}"; omin="${BASH_REMATCH[2]}"; opat="${BASH_REMATCH[3]}"; obld="${BASH_REMATCH[6]:-0}"
+            [[ "$cur" =~ $ci_tag_re ]] || return 1
+            cmaj="${BASH_REMATCH[1]}"; cmin="${BASH_REMATCH[2]}"; cpat="${BASH_REMATCH[3]}"; cbld="${BASH_REMATCH[6]:-0}"
+            if (( 10#$omaj != 10#$cmaj )); then (( 10#$omaj < 10#$cmaj )); return; fi
+            if (( 10#$omin != 10#$cmin )); then (( 10#$omin < 10#$cmin )); return; fi
+            if (( 10#$opat != 10#$cpat )); then (( 10#$opat < 10#$cpat )); return; fi
+            (( 10#$obld < 10#$cbld ))
+          }
+          if [[ "$IS_PRERELEASE" == "true" && "$RELEASE_TAG" =~ $ci_tag_re ]]; then
+            # Prune only strictly older CI/canary prereleases so rerunning an old job cannot delete a newer one.
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.prerelease == true) | .tag_name' | while IFS= read -r old_tag; do
+              if [[ -n "$old_tag" && "$old_tag" != "$RELEASE_TAG" ]] && is_older_ci_tag "$old_tag" "$RELEASE_TAG"; then
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              fi
+            done
+          fi
