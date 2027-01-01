@@ -1,6 +1,6 @@
 # android-ci
 
-Shared reusable GitHub Actions workflows for Android apps (`hearth`, `nagi`, `togi`, `kaku`, `buku-kas`, `mushafku`).
+Shared reusable GitHub Actions workflows for Android apps (`hearth`, `nagi`, `hone`, `bootkit`, `buku-kas`, `mushafku`).
 
 This repo stores **no secrets and no release artifacts**. Each app keeps its own signing secrets, tags, GitHub Releases, changelogs, in-app updater URLs, Obtainium URLs, and Telegram/web hub feeds.
 
@@ -15,8 +15,8 @@ This repo stores **no secrets and no release artifacts**. Each app keeps its own
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `hearth` | `9.7.1` | `HEARTH_` | `env` | `3` | `per_apk` | `hearth-v{version}-release.apk` | `run_lint: true` |
 | `nagi` | `9.7.1` | `NAGI_` | `env` | `0` | `per_apk` | `nagi-v{version}-release.apk` | `run_lint: true` |
-| `togi` | `9.7.1` | `TOGI_` | `env` | `0` | `per_apk` | `togi-v{version}-release.apk` | `run_lint: true` |
-| `kaku` | `9.7.1` | `KAKU_` | `gradle_prop` | `0` | `sums` | `Kaku-v{version}.apk` | `include_version_code_marker: true` |
+| `hone` | `9.7.1` | `HONE_` | `env` | `0` | `per_apk` | `hone-v{version}-release.apk` | `run_lint: true` |
+| `bootkit` | `9.7.1` | `BOOTKIT_` | `gradle_prop` | `0` | `sums` | `Bootkit-v{version}.apk` | `include_version_code_marker: true` |
 | `buku-kas` | `9.7.1` | `""` | `env` | `0` | `sums` | `BukuKas-v{version}.apk` | `run_lint: false`, `upload_room_schemas: true` |
 | `mushafku` | `9.9.4` | `""` | `env` | `0` | `sums` | `Mushafku-v{version}.apk` | `run_lint: true`, `upload_lint_report: true` |
 
