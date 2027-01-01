@@ -20,11 +20,6 @@ on:
         type: string
         required: false
         default: "9.7.1"
-      java_version:
-        description: "Temurin JDK version"
-        type: string
-        required: false
-        default: "21"
       signing_env_prefix:
         description: "Env var prefix expected by app/build.gradle.kts (e.g. NAGI_ or empty)"
         type: string
@@ -56,7 +51,7 @@ on:
         required: false
         default: true
       checksum_mode:
-        description: "Checksum asset mode: sums (SHA256SUMS.txt), per_apk (<apk>.sha256), or both"
+        description: "Checksum asset mode: sums (SHA256SUMS.txt) or per_apk (<apk>.sha256)"
         type: string
         required: false
         default: "sums"
@@ -80,16 +75,6 @@ on:
         type: boolean
         required: false
         default: false
-      allow_debug_signing_flag:
-        description: "Pass -PallowDebugSigning=true for minified-preview builds"
-        type: boolean
-        required: false
-        default: true
-      mark_latest_on_stable:
-        description: "Pass --latest when creating a stable release"
-        type: boolean
-        required: false
-        default: true
     secrets:
       KEYSTORE_BASE64:
         required: false
@@ -133,7 +118,7 @@ jobs:
           [[ "$SIGNING_PREFIX" =~ ^[A-Z0-9_]*$ ]] || { echo "::error::Invalid signing_env_prefix: $SIGNING_PREFIX"; exit 1; }
           [[ "$VERSION_PASS_MODE" == "env" || "$VERSION_PASS_MODE" == "gradle_prop" ]] || { echo "::error::Invalid version_pass_mode: $VERSION_PASS_MODE"; exit 1; }
           [[ "$BUILD_MODE" == "release-signed" || "$BUILD_MODE" == "minified-preview" || "$BUILD_MODE" == "debug" ]] || { echo "::error::Invalid build_mode: $BUILD_MODE"; exit 1; }
-          [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "per_apk" || "$CHECKSUM_MODE" == "both" ]] || { echo "::error::Invalid checksum_mode: $CHECKSUM_MODE"; exit 1; }
+          [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "per_apk" ]] || { echo "::error::Invalid checksum_mode: $CHECKSUM_MODE"; exit 1; }
           [[ "$VERSION_CODE_OFFSET" =~ ^[0-9]+$ ]] || { echo "::error::Invalid version_code_offset: $VERSION_CODE_OFFSET"; exit 1; }
 
       - name: Checkout source
@@ -155,13 +140,13 @@ jobs:
           PUBLISH="false"
           if [[ -n "${INPUT_VER}" ]]; then
             CLEAN_VER="${INPUT_VER#v}"
-            if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Invalid version_name_override: $INPUT_VER"
+            if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-ci\.[0-9]+(\.[0-9a-fA-F]+)?)?$ ]]; then
+              echo "::error::Invalid version_name_override: $INPUT_VER. Expected X.Y.Z or X.Y.Z-ci.<n>[.<sha>]."
               exit 1
             fi
             VERSION_NAME="$CLEAN_VER"
             RELEASE_TAG="v${CLEAN_VER}"
-            if [[ "$CLEAN_VER" == *-* ]]; then
+            if [[ "$CLEAN_VER" == *-ci.* ]]; then
               IS_PRERELEASE="true"
             else
               IS_PRERELEASE="false"
@@ -223,11 +208,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Resolved version=${VERSION_NAME} code=${VERSION_CODE} tag=${RELEASE_TAG} prerelease=${IS_PRERELEASE} publish=${PUBLISH}"
 
-      - name: Set up JDK
+      - name: Set up JDK 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
-          java-version: ${{ inputs.java_version }}
+          java-version: "21"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
@@ -271,7 +256,6 @@ jobs:
           BUILD_MODE: ${{ inputs.build_mode }}
           VERSION_PASS_MODE: ${{ inputs.version_pass_mode }}
           RUN_LINT: ${{ inputs.run_lint }}
-          ALLOW_DEBUG_SIGNING_FLAG: ${{ inputs.allow_debug_signing_flag }}
           SIGNING_PREFIX: ${{ inputs.signing_env_prefix }}
           VER_NAME: ${{ steps.version.outputs.version_name }}
           VER_CODE: ${{ steps.version.outputs.version_code }}
@@ -291,29 +275,25 @@ jobs:
             tasks+=(assembleRelease)
           fi
           gradle_args=(--no-daemon --console=plain)
-          env_args=()
           if [[ "$VERSION_PASS_MODE" == "gradle_prop" ]]; then
             gradle_args+=("-PversionName=${VER_NAME}" "-PversionCode=${VER_CODE}")
-          else
-            env_args+=("APP_VERSION_NAME=${VER_NAME}" "APP_VERSION_CODE=${VER_CODE}")
           fi
-          if [[ "$BUILD_MODE" == "minified-preview" && "$ALLOW_DEBUG_SIGNING_FLAG" == "true" ]]; then
+          if [[ "$BUILD_MODE" == "minified-preview" ]]; then
             gradle_args+=("-PallowDebugSigning=true")
           fi
-          if [[ "$BUILD_MODE" == "release-signed" ]]; then
-            # Pass prefixed signing vars only to the Gradle process instead of persisting them to GITHUB_ENV.
-            env_args+=(
-              "${SIGNING_PREFIX}KEYSTORE_FILE=${KEYSTORE_FILE}"
-              "${SIGNING_PREFIX}KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}"
-              "${SIGNING_PREFIX}KEY_ALIAS=${KEY_ALIAS}"
-              "${SIGNING_PREFIX}KEY_PASSWORD=${KEY_PASSWORD}"
-            )
-          fi
-          if (( ${#env_args[@]} > 0 )); then
-            env "${env_args[@]}" gradle "${gradle_args[@]}" "${tasks[@]}"
-          else
-            gradle "${gradle_args[@]}" "${tasks[@]}"
-          fi
+          (
+            if [[ "$VERSION_PASS_MODE" != "gradle_prop" ]]; then
+              export "APP_VERSION_NAME=${VER_NAME}" "APP_VERSION_CODE=${VER_CODE}"
+            fi
+            if [[ "$BUILD_MODE" == "release-signed" ]]; then
+              # Export inside a subshell so signing secrets stay out of argv and GITHUB_ENV.
+              export "${SIGNING_PREFIX}KEYSTORE_FILE=${KEYSTORE_FILE}"
+              export "${SIGNING_PREFIX}KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}"
+              export "${SIGNING_PREFIX}KEY_ALIAS=${KEY_ALIAS}"
+              export "${SIGNING_PREFIX}KEY_PASSWORD=${KEY_PASSWORD}"
+            fi
+            exec gradle "${gradle_args[@]}" "${tasks[@]}"
+          )
 
       - name: Remove temporary release keystore
         if: always()
@@ -352,8 +332,8 @@ jobs:
           else
             apks=(app/build/outputs/apk/release/*.apk)
           fi
-          if [[ ${#apks[@]} -eq 0 ]]; then
-            echo "::error::No built APK found for mode ${BUILD_MODE}."
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 built APK for mode ${BUILD_MODE}, found ${#apks[@]}."
             exit 1
           fi
           stage_dir="${RUNNER_TEMP}/release-assets"
@@ -365,10 +345,9 @@ jobs:
           fi
           cp "${apks[0]}" "${stage_dir}/${apk_name}"
           if [[ "$BUILD_MODE" == "release-signed" ]]; then
-            if [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "both" ]]; then
+            if [[ "$CHECKSUM_MODE" == "sums" ]]; then
               (cd "$stage_dir" && sha256sum "$apk_name" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
-            fi
-            if [[ "$CHECKSUM_MODE" == "per_apk" || "$CHECKSUM_MODE" == "both" ]]; then
+            else
               (cd "$stage_dir" && sha256sum "$apk_name" > "${apk_name}.sha256" && sha256sum -c "${apk_name}.sha256")
             fi
           fi
@@ -417,10 +396,13 @@ jobs:
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
           CHECKSUM_MODE: ${{ inputs.checksum_mode }}
           INCLUDE_VC_MARKER: ${{ inputs.include_version_code_marker }}
-          MARK_LATEST: ${{ inputs.mark_latest_on_stable }}
           PKG_DIR: ${{ runner.temp }}/release-pkg
         run: |
           set -euo pipefail
+          if [[ -z "$RELEASE_TAG" || -z "$VERSION_NAME" || -z "$VERSION_CODE" ]]; then
+            echo "::error::Missing build outputs (possibly secret-masked): release_tag='${RELEASE_TAG}' version_name='${VERSION_NAME}' version_code='${VERSION_CODE}'."
+            exit 1
+          fi
           shopt -s nullglob
           # Discover APK directly from release-pkg so job outputs never trip secret-masking on key aliases.
           found_apks=("${PKG_DIR}"/*.apk)
@@ -430,16 +412,17 @@ jobs:
           fi
           APK_NAME="$(basename "${found_apks[0]}")"
           assets=("${PKG_DIR}/${APK_NAME}")
-          if [[ "$CHECKSUM_MODE" == "sums" || "$CHECKSUM_MODE" == "both" ]]; then
+          if [[ "$CHECKSUM_MODE" == "sums" ]]; then
             (cd "$PKG_DIR" && sha256sum -c SHA256SUMS.txt)
             assets+=("${PKG_DIR}/SHA256SUMS.txt")
-          fi
-          if [[ "$CHECKSUM_MODE" == "per_apk" || "$CHECKSUM_MODE" == "both" ]]; then
+          else
             (cd "$PKG_DIR" && sha256sum -c "${APK_NAME}.sha256")
             assets+=("${PKG_DIR}/${APK_NAME}.sha256")
           fi
 
-          if existing_sha="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish -q .targetCommitish 2>/dev/null)"; then
+          err_file="$(mktemp)"
+          if existing_sha="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish -q .targetCommitish 2>"$err_file")"; then
+            rm -f "$err_file"
             if [[ "$IS_PRERELEASE" != "true" ]]; then
               echo "::error::Stable release ${RELEASE_TAG} already exists; refusing to overwrite."
               exit 1
@@ -450,15 +433,18 @@ jobs:
             fi
             gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
+            err_msg="$(cat "$err_file")"
+            rm -f "$err_file"
+            if ! printf '%s' "$err_msg" | grep -qiE 'release not found|HTTP 404'; then
+              echo "::error::Failed to query release ${RELEASE_TAG}: ${err_msg}"
+              exit 1
+            fi
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               title="${APP_NAME} CI ${VERSION_NAME}"
               flags=(--title "$title" --target "$GITHUB_SHA" --prerelease)
             else
               title="${APP_NAME} v${VERSION_NAME}"
-              flags=(--title "$title" --target "$GITHUB_SHA")
-              if [[ "$MARK_LATEST" == "true" ]]; then
-                flags+=(--latest)
-              fi
+              flags=(--title "$title" --target "$GITHUB_SHA" --latest)
             fi
             if [[ "$INCLUDE_VC_MARKER" == "true" ]]; then
               if [[ "$IS_PRERELEASE" == "true" ]]; then

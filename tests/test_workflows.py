@@ -3,8 +3,11 @@
 
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
+
+BASH = shutil.which("bash") or "/bin/bash"
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
@@ -119,13 +122,50 @@ def main() -> None:
         ovr = run_resolve({"INPUT_VER": "v2.0.0"})
         assert ovr["version_name"] == "2.0.0" and ovr["is_prerelease"] == "false" and ovr["should_publish"] == "true", ovr
 
+        ovr_ci = run_resolve({"INPUT_VER": "0.8.4-ci.5.abc1234"})
+        assert ovr_ci["version_name"] == "0.8.4-ci.5.abc1234" and ovr_ci["is_prerelease"] == "true", ovr_ci
+
         tag = run_resolve({"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v1.0.2"})
         assert tag["release_tag"] == "v1.0.2" and tag["is_prerelease"] == "false" and tag["should_publish"] == "true", tag
 
         run_resolve({"INPUT_VER": "1.0.2;rm -rf /"}, expect_ok=False)
+        run_resolve({"INPUT_VER": "0.8.4-c1.5"}, expect_ok=False)
+        run_resolve({"INPUT_VER": "0.8.4-rc.1"}, expect_ok=False)
         print("OK resolve version cases")
 
-    # Verify input validation rejects unsafe patterns and accepts valid ones.
+    # Verify resolve version when a repo has no stable tags yet (hearth/mushafku case).
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td) / "no_stable"
+        (repo / "app").mkdir(parents=True)
+        out_file = Path(td) / "gh_out"
+        git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+        git("init", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        (repo / "app" / "build.gradle.kts").write_text('val baseVersion = "0.8.4"\n', encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "c1")
+        git("tag", "v0.8.4-ci.1.aaaaaaa")
+        (repo / "f.txt").write_text("2\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "c2")
+        env = {
+            "PATH": subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True),
+            "GITHUB_OUTPUT": str(out_file),
+            "GITHUB_REF_TYPE": "branch",
+            "GITHUB_REF_NAME": "main",
+            "INPUT_VER": "",
+            "INPUT_PUBLISH": "true",
+            "BUILD_MODE": "release-signed",
+            "VERSION_CODE_OFFSET": "0",
+        }
+        proc = subprocess.run(["bash", "-c", resolve_script], cwd=repo, env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        res = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+        assert res["version_name"].startswith("0.8.4-ci.2.") and res["version_code"] == "2", res
+        print("OK resolve version without stable tags")
+
+    # Verify input validation rejects unsafe patterns and removed modes.
     validate_script = release_blocks["Validate workflow inputs"]
     base_val_env = {
         "PATH": subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True),
@@ -140,6 +180,7 @@ def main() -> None:
     assert subprocess.run(["bash", "-c", validate_script], env=base_val_env, capture_output=True).returncode == 0
     assert subprocess.run(["bash", "-c", validate_script], env={**base_val_env, "APK_NAME_PATTERN": "a..b-{version}.apk"}, capture_output=True).returncode != 0
     assert subprocess.run(["bash", "-c", validate_script], env={**base_val_env, "SIGNING_PREFIX": "BAD;CMD_"}, capture_output=True).returncode != 0
+    assert subprocess.run(["bash", "-c", validate_script], env={**base_val_env, "CHECKSUM_MODE": "both"}, capture_output=True).returncode != 0
     # Ensure every needs.build.outputs.<key> reference is declared under jobs.build.outputs.
     rel_text = (ROOT / ".github" / "workflows" / "android-release.yml").read_text(encoding="utf-8")
     out_block = re.search(r"    outputs:\n((?:      .+\n)+)", rel_text)
@@ -152,8 +193,122 @@ def main() -> None:
     assert rel_text.count("name: release-pkg") == 2, "release-pkg must be used by both upload and download steps"
     print("OK input validation and output wiring cases")
 
-    # Extract and test is_older_ci_tag directly from the publish script.
+    # Verify subshell Gradle invocation passes expected args and prefixed signing env vars.
+    build_script = release_blocks["Test, lint, and build APK"]
+    with tempfile.TemporaryDirectory() as td:
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        log_file = Path(td) / "gradle.log"
+        gradle_stub = bin_dir / "gradle"
+        gradle_stub.write_text(
+            f"#!{BASH}\n"
+            f'printf "ARGS=%s\\n" "$*" > "{log_file}"\n'
+            f'printf "ENV_VN=%s ENV_VC=%s KS=%s\\n" "${{APP_VERSION_NAME:-}}" "${{APP_VERSION_CODE:-}}" "${{NAGI_KEYSTORE_FILE:-}}" >> "{log_file}"\n',
+            encoding="utf-8",
+        )
+        gradle_stub.chmod(0o755)
+        sys_path = subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True)
+        base_build_env = {
+            "PATH": f"{bin_dir}:{sys_path}",
+            "BUILD_MODE": "release-signed",
+            "VERSION_PASS_MODE": "env",
+            "RUN_LINT": "true",
+            "SIGNING_PREFIX": "NAGI_",
+            "VER_NAME": "1.0.2-ci.1.abc1234",
+            "VER_CODE": "5",
+            "KEYSTORE_FILE": "/tmp/ks.jks",
+            "KEYSTORE_PASSWORD": "pw",
+            "KEY_ALIAS": "alias",
+            "KEY_PASSWORD": "kpw",
+        }
+        p = subprocess.run(["bash", "-c", build_script], env=base_build_env, capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        out = log_file.read_text(encoding="utf-8")
+        assert "ENV_VN=1.0.2-ci.1.abc1234 ENV_VC=5 KS=/tmp/ks.jks" in out, out
+        assert "lintDebug assembleRelease" in out, out
+
+        p2 = subprocess.run(
+            ["bash", "-c", build_script],
+            env={**base_build_env, "BUILD_MODE": "minified-preview", "VERSION_PASS_MODE": "gradle_prop", "RUN_LINT": "false"},
+            capture_output=True,
+            text=True,
+        )
+        assert p2.returncode == 0, p2.stderr
+        out2 = log_file.read_text(encoding="utf-8")
+        assert "-PversionName=1.0.2-ci.1.abc1234 -PversionCode=5 -PallowDebugSigning=true" in out2, out2
+        assert "ENV_VN= ENV_VC= KS=" in out2, out2
+        print("OK gradle subshell env/arg cases")
+
+    # Verify Stage APK and checksums requires exactly 1 APK and generates matching checksums.
+    stage_script = release_blocks["Stage APK and checksums"]
+    with tempfile.TemporaryDirectory() as td:
+        tmp_root = Path(td) / "runner"
+        rel_dir = Path(td) / "app/build/outputs/apk/release"
+        rel_dir.mkdir(parents=True)
+        sys_path = subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True)
+        st_env = {
+            "PATH": sys_path,
+            "RUNNER_TEMP": str(tmp_root),
+            "BUILD_MODE": "release-signed",
+            "ARTIFACT_PREFIX": "nagi",
+            "APK_NAME_PATTERN": "nagi-v{version}-release.apk",
+            "CHECKSUM_MODE": "per_apk",
+            "VERSION_NAME": "1.0.2",
+        }
+        assert subprocess.run(["bash", "-c", stage_script], cwd=td, env=st_env, capture_output=True).returncode != 0
+        (rel_dir / "a.apk").write_bytes(b"apk1")
+        assert subprocess.run(["bash", "-c", stage_script], cwd=td, env=st_env, capture_output=True).returncode == 0
+        assert (tmp_root / "release-assets/nagi-v1.0.2-release.apk.sha256").is_file()
+        assert subprocess.run(["bash", "-c", stage_script], cwd=td, env={**st_env, "CHECKSUM_MODE": "sums"}, capture_output=True).returncode == 0
+        assert (tmp_root / "release-assets/SHA256SUMS.txt").is_file()
+        (rel_dir / "b.apk").write_bytes(b"apk2")
+        assert subprocess.run(["bash", "-c", stage_script], cwd=td, env=st_env, capture_output=True).returncode != 0
+        print("OK stage single-APK guard cases")
+
+    # Verify publish guards against empty outputs, bad APK count, and non-404 gh errors.
     pub_script = release_blocks["Publish GitHub Release and prune older CI prereleases"]
+    with tempfile.TemporaryDirectory() as td:
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        pkg_dir = Path(td) / "pkg"
+        pkg_dir.mkdir()
+        gh_stub = bin_dir / "gh"
+        gh_stub.write_text(
+            f"#!{BASH}\n"
+            'echo "HTTP 502: Bad Gateway" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        gh_stub.chmod(0o755)
+        sys_path = subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True)
+        pub_env = {
+            "PATH": f"{bin_dir}:{sys_path}",
+            "GH_TOKEN": "tok",
+            "GITHUB_REPOSITORY": "tekocheng/nagi",
+            "GITHUB_SHA": "abc1234",
+            "APP_NAME": "Nagi",
+            "RELEASE_TAG": "v1.0.2-ci.1.abc1234",
+            "VERSION_NAME": "1.0.2-ci.1.abc1234",
+            "VERSION_CODE": "5",
+            "IS_PRERELEASE": "true",
+            "CHECKSUM_MODE": "per_apk",
+            "INCLUDE_VC_MARKER": "false",
+            "PKG_DIR": str(pkg_dir),
+        }
+        assert subprocess.run(["bash", "-c", pub_script], env={**pub_env, "RELEASE_TAG": ""}, capture_output=True).returncode != 0
+        assert subprocess.run(["bash", "-c", pub_script], env=pub_env, capture_output=True).returncode != 0
+        apk = pkg_dir / "nagi-v1.0.2-ci.1.abc1234-release.apk"
+        apk.write_bytes(b"apk")
+        sha = subprocess.check_output(["sha256sum", apk.name], cwd=pkg_dir, text=True)
+        (pkg_dir / f"{apk.name}.sha256").write_text(sha, encoding="utf-8")
+        p_502 = subprocess.run(["bash", "-c", pub_script], env=pub_env, capture_output=True, text=True)
+        assert p_502.returncode != 0 and "Failed to query release" in p_502.stdout, p_502.stdout + p_502.stderr
+        (pkg_dir / "extra.apk").write_bytes(b"apk2")
+        p_two = subprocess.run(["bash", "-c", pub_script], env=pub_env, capture_output=True, text=True)
+        assert p_two.returncode != 0 and "Expected exactly 1 APK" in p_two.stdout, p_two.stdout + p_two.stderr
+        print("OK publish guard cases")
+
+    # Extract and test is_older_ci_tag directly from the publish script.
     m_fn = re.search(r"(ci_tag_re=.*?\n\s*\})", pub_script, flags=re.DOTALL)
     assert m_fn, "Could not extract is_older_ci_tag function"
     fn_block = m_fn.group(1)
