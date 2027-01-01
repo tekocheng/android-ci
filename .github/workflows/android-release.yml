@@ -117,7 +117,6 @@ jobs:
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
       should_publish: ${{ steps.version.outputs.should_publish }}
       apk_name: ${{ steps.stage.outputs.apk_name }}
-      pkg_artifact: ${{ steps.stage.outputs.pkg_artifact }}
     steps:
       - name: Validate workflow inputs
         env:
@@ -375,20 +374,23 @@ jobs:
               (cd "$stage_dir" && sha256sum "$apk_name" > "${apk_name}.sha256" && sha256sum -c "${apk_name}.sha256")
             fi
           fi
-          if [[ "$BUILD_MODE" == "release-signed" ]]; then
-            pkg_artifact="${ARTIFACT_PREFIX}-release-apk"
-          else
-            pkg_artifact="${ARTIFACT_PREFIX}-${BUILD_MODE}-apk"
-          fi
-          {
-            echo "apk_name=${apk_name}"
-            echo "pkg_artifact=${pkg_artifact}"
-          } >> "$GITHUB_OUTPUT"
+          echo "apk_name=${apk_name}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK artifact
+      - name: Upload release package artifact
+        if: inputs.build_mode == 'release-signed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.stage.outputs.pkg_artifact }}
+          # Constant name avoids GitHub secret-masking when a key alias matches the app slug.
+          name: release-pkg
+          path: ${{ runner.temp }}/release-assets/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload non-release APK artifact
+        if: inputs.build_mode != 'release-signed'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_prefix }}-${{ inputs.build_mode }}-apk
           path: ${{ runner.temp }}/release-assets/*
           retention-days: 7
           if-no-files-found: error
@@ -405,7 +407,7 @@ jobs:
       - name: Download release package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.build.outputs.pkg_artifact }}
+          name: release-pkg
           path: ${{ runner.temp }}/release-pkg
 
       - name: Publish GitHub Release and prune older CI prereleases

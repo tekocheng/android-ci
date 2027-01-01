@@ -147,6 +147,8 @@ def main() -> None:
     declared = set(re.findall(r"^      ([a-z_]+):", out_block.group(1), flags=re.MULTILINE))
     used = set(re.findall(r"needs\.build\.outputs\.([a-z_]+)", rel_text))
     assert used <= declared, f"Undeclared outputs referenced: {used - declared}"
+    assert "pkg_artifact" not in rel_text, "pkg_artifact output should be replaced by constant release-pkg"
+    assert rel_text.count("name: release-pkg") == 2, "release-pkg must be used by both upload and download steps"
     print("OK input validation and output wiring cases")
 
     # Extract and test is_older_ci_tag directly from the publish script.
