@@ -326,6 +326,29 @@ is_older_ci_tag v1.0.1-ci.99.aaa1111 v1.0.2-ci.1.bbb2222
     assert proc.returncode == 0, f"is_older_ci_tag failed:\n{proc.stderr}"
     print("OK is_older_ci_tag cases")
 
+    # Verify optional google-services.json decoding skips when empty, validates JSON, and cleans up on error.
+    gs_script = release_blocks["Decode optional google-services.json"]
+    with tempfile.TemporaryDirectory() as td:
+        out_file = Path(td) / "gh_out"
+        sys_path = subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True)
+        base_gs_env = {"PATH": sys_path, "GITHUB_OUTPUT": str(out_file)}
+        out_file.write_text("", encoding="utf-8")
+        p_empty = subprocess.run(["bash", "-c", gs_script], cwd=td, env={**base_gs_env, "GOOGLE_SERVICES_JSON_BASE64": ""}, capture_output=True, text=True)
+        assert p_empty.returncode == 0 and not (Path(td) / "app/google-services.json").exists(), p_empty.stderr
+        assert "created=true" not in out_file.read_text(encoding="utf-8")
+
+        import base64
+        valid_b64 = base64.b64encode(b'{"project_info":{"project_id":"demo"},"client":[{"client_info":{}}]}').decode()
+        out_file.write_text("", encoding="utf-8")
+        p_ok = subprocess.run(["bash", "-c", gs_script], cwd=td, env={**base_gs_env, "GOOGLE_SERVICES_JSON_BASE64": valid_b64}, capture_output=True, text=True)
+        assert p_ok.returncode == 0 and (Path(td) / "app/google-services.json").is_file(), p_ok.stderr
+        assert "created=true" in out_file.read_text(encoding="utf-8")
+
+        bad_b64 = base64.b64encode(b'{"not_firebase":true}').decode()
+        p_bad = subprocess.run(["bash", "-c", gs_script], cwd=td, env={**base_gs_env, "GOOGLE_SERVICES_JSON_BASE64": bad_b64}, capture_output=True, text=True)
+        assert p_bad.returncode != 0 and not (Path(td) / "app/google-services.json").exists()
+        print("OK optional google-services.json cases")
+
 
 if __name__ == "__main__":
     main()
