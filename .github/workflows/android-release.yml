@@ -351,7 +351,12 @@ jobs:
           ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
           APK_NAME_PATTERN: ${{ inputs.apk_name_pattern }}
           CHECKSUM_MODE: ${{ inputs.checksum_mode }}
+          APP_NAME: ${{ inputs.app_name }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+          INCLUDE_VC_MARKER: ${{ inputs.include_version_code_marker }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -377,6 +382,29 @@ jobs:
               (cd "$stage_dir" && sha256sum "$apk_name" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
             else
               (cd "$stage_dir" && sha256sum "$apk_name" > "${apk_name}.sha256" && sha256sum -c "${apk_name}.sha256")
+            fi
+            if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+              prev_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --merged HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "${RELEASE_TAG:-}" | sort -V | tail -n 1 || true)"
+              if [[ -n "$prev_tag" ]]; then
+                log_range="${prev_tag}..HEAD"
+                heading="## Changes since ${prev_tag}"
+              else
+                log_range="HEAD"
+                heading="## Changes"
+              fi
+              changelog="$(git log --no-merges -n 30 --pretty=format:'- %s (%h)' "$log_range" | sed -E 's/[[:space:]]*\[(skip ci|ci skip)\]//gi' | grep -vE '^- chore\(version\): bump baseVersion' || true)"
+              {
+                if [[ "${INCLUDE_VC_MARKER:-false}" == "true" && -n "${VERSION_CODE:-}" ]]; then
+                  printf '<!-- version-code:%s -->\n\n' "${VERSION_CODE}"
+                fi
+                if [[ -n "$changelog" ]]; then
+                  printf '%s\n\n%s\n' "$heading" "$changelog"
+                elif [[ "${IS_PRERELEASE:-false}" == "true" ]]; then
+                  printf 'Signed CI pre-release build of %s %s.\n' "${APP_NAME:-App}" "${VERSION_NAME}"
+                else
+                  printf 'Signed release build of %s %s.\n' "${APP_NAME:-App}" "${RELEASE_TAG:-v${VERSION_NAME}}"
+                fi
+              } > "${stage_dir}/RELEASE_NOTES.md"
             fi
           fi
 
@@ -460,6 +488,9 @@ jobs:
               exit 1
             fi
             gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            if [[ -s "${PKG_DIR}/RELEASE_NOTES.md" ]]; then
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "${PKG_DIR}/RELEASE_NOTES.md"
+            fi
           else
             err_msg="$(cat "$err_file")"
             rm -f "$err_file"
@@ -474,7 +505,9 @@ jobs:
               title="${APP_NAME} v${VERSION_NAME}"
               flags=(--title "$title" --target "$GITHUB_SHA" --latest)
             fi
-            if [[ "$INCLUDE_VC_MARKER" == "true" ]]; then
+            if [[ -s "${PKG_DIR}/RELEASE_NOTES.md" ]]; then
+              flags+=(--notes-file "${PKG_DIR}/RELEASE_NOTES.md")
+            elif [[ "$INCLUDE_VC_MARKER" == "true" ]]; then
               if [[ "$IS_PRERELEASE" == "true" ]]; then
                 notes="<!-- version-code:${VERSION_CODE} -->"$'\n\n'"Signed CI pre-release build of ${APP_NAME} ${VERSION_NAME}."
               else

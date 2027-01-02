@@ -265,6 +265,53 @@ def main() -> None:
         assert subprocess.run(["bash", "-c", stage_script], cwd=td, env=st_env, capture_output=True).returncode != 0
         print("OK stage single-APK guard cases")
 
+    # Verify Stage APK generates RELEASE_NOTES.md from git commits since previous stable tag.
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td) / "repo"
+        tmp_root = Path(td) / "runner"
+        rel_dir = repo / "app/build/outputs/apk/release"
+        rel_dir.mkdir(parents=True)
+        git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+        git("init", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        (repo / "a.txt").write_text("1\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "feat: initial release")
+        git("tag", "v1.0.1")
+        (repo / "a.txt").write_text("2\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "chore(version): bump baseVersion to 1.0.2 [skip ci]")
+        (repo / "a.txt").write_text("3\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "feat(notify): add auto FCM topics [skip ci]")
+        git("tag", "v1.0.2")
+        (rel_dir / "app-release.apk").write_bytes(b"apk")
+        sys_path = subprocess.check_output(["sh", "-c", "printf %s \"$PATH\""], text=True)
+        rn_env = {
+            "PATH": sys_path,
+            "RUNNER_TEMP": str(tmp_root),
+            "BUILD_MODE": "release-signed",
+            "ARTIFACT_PREFIX": "bootkit",
+            "APK_NAME_PATTERN": "Bootkit-v{version}.apk",
+            "CHECKSUM_MODE": "sums",
+            "APP_NAME": "Bootkit",
+            "RELEASE_TAG": "v1.0.2",
+            "VERSION_NAME": "1.0.2",
+            "VERSION_CODE": "28",
+            "IS_PRERELEASE": "false",
+            "INCLUDE_VC_MARKER": "true",
+        }
+        p_rn = subprocess.run(["bash", "-c", stage_script], cwd=repo, env=rn_env, capture_output=True, text=True)
+        assert p_rn.returncode == 0, p_rn.stderr
+        notes = (tmp_root / "release-assets/RELEASE_NOTES.md").read_text(encoding="utf-8")
+        assert "<!-- version-code:28 -->" in notes, notes
+        assert "## Changes since v1.0.1" in notes, notes
+        assert "feat(notify): add auto FCM topics" in notes, notes
+        assert "[skip ci]" not in notes, notes
+        assert "bump baseVersion" not in notes, notes
+        print("OK release notes generation cases")
+
     # Verify publish guards against empty outputs, bad APK count, and non-404 gh errors.
     pub_script = release_blocks["Publish GitHub Release and prune older CI prereleases"]
     with tempfile.TemporaryDirectory() as td:
